@@ -11,6 +11,17 @@ export interface ChangeRecord {
   context: ChangeContext;
   summary: string;
   metadata: ChangeMetadata;
+  analysis?: ChangeAnalysisData;
+}
+
+export interface ChangeAnalysisData {
+  detailedSummary: string;
+  impactScope: 'isolated' | 'component' | 'module' | 'project';
+  affectedComponents: string[];
+  risks: RiskData[];
+  complexity: ComplexityData;
+  changeType: string;
+  crossFileImpacts: CrossFileImpactData[];
 }
 
 export enum ChangeAction {
@@ -54,6 +65,27 @@ export interface ChangeHistoryQuery {
   filePattern?: string;
   action?: ChangeAction;
   searchText?: string;
+}
+
+export interface RiskData {
+  level: 'low' | 'medium' | 'high';
+  category: string;
+  description: string;
+  recommendation: string;
+}
+
+export interface ComplexityData {
+  score: number;
+  level: 'low' | 'medium' | 'high';
+  description: string;
+}
+
+export interface CrossFileImpactData {
+  sourceFile: string;
+  impactType: string;
+  affectedFiles: string[];
+  severity: 'low' | 'medium' | 'high';
+  description: string;
 }
 
 export interface StorageManager {

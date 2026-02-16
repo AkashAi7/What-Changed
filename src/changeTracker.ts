@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import { createTwoFilesPatch } from 'diff';
 import { ChangeRecord, ChangeAction, FileChange, ChangeContext, StorageManager } from './types';
+import { ChangeImpactAnalyzer } from './impactAnalyzer';
 
 /**
  * Tracks changes made by AI agents in the workspace
@@ -16,12 +17,14 @@ export class AgentChangeTracker {
   private autoCommitTimer: NodeJS.Timeout | undefined;
   private onChangeCommitted: vscode.EventEmitter<void> = new vscode.EventEmitter<void>();
   public readonly onDidCommitChange: vscode.Event<void> = this.onChangeCommitted.event;
+  private impactAnalyzer: ChangeImpactAnalyzer;
 
   constructor(
     private storageManager: StorageManager,
     private outputChannel: vscode.OutputChannel
   ) {
     this.currentSessionId = this.generateSessionId();
+    this.impactAnalyzer = new ChangeImpactAnalyzer(outputChannel);
   }
 
   /**
@@ -112,6 +115,24 @@ export class AgentChangeTracker {
       }
     };
 
+    // Perform impact analysis
+    this.outputChannel.appendLine('Analyzing change impact...');
+    const analysis = await this.impactAnalyzer.analyzeChange(record);
+    
+    // Add analysis to record
+    record.analysis = {
+      detailedSummary: analysis.summary,
+      impactScope: analysis.impact.scope,
+      affectedComponents: analysis.affectedComponents,
+      risks: analysis.risks,
+      complexity: analysis.complexity,
+      changeType: analysis.changeType,
+      crossFileImpacts: analysis.impact.crossFileReferences
+    };
+    
+    // Update summary with analysis
+    record.summary = `[${analysis.changeType}] ${analysis.summary}`;
+
     await this.storageManager.saveChange(record);
     
     // Clear pending changes
@@ -120,17 +141,28 @@ export class AgentChangeTracker {
     this.currentContext = null;
 
     this.outputChannel.appendLine(`Change committed: ${record.summary}`);
+    this.outputChannel.appendLine(`Impact scope: ${analysis.impact.scope}`);
+    this.outputChannel.appendLine(`Complexity: ${analysis.complexity.level} (${analysis.complexity.score})`);
+    if (analysis.risks.length > 0) {
+      this.outputChannel.appendLine(`Risks identified: ${analysis.risks.length}`);
+    }
     
     // Fire event for UI refresh
     this.onChangeCommitted.fire();
     
-    // Show notification
+    // Show enhanced notification
+    const riskEmoji = analysis.risks.some(r => r.level === 'high') ? '⚠️' : 
+                      analysis.risks.length > 0 ? '⚡' : '✅';
+    
     vscode.window.showInformationMessage(
-      `📝 Change tracked: ${record.summary}`,
-      'View History'
+      `${riskEmoji} ${record.summary}`,
+      'View Details',
+      'View Impact'
     ).then(selection => {
-      if (selection === 'View History') {
-        vscode.commands.executeCommand('agentChangeTracker.viewHistory');
+      if (selection === 'View Details') {
+        vscode.commands.executeCommand('agentChangeTracker.viewChangeDetails', record);
+      } else if (selection === 'View Impact') {
+        vscode.commands.executeCommand('agentChangeTracker.viewImpactAnalysis', record);
       }
     });
   }
