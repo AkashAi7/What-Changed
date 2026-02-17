@@ -1,18 +1,50 @@
 import * as vscode from 'vscode';
 import { ChangeContext } from './types';
 import { AgentChangeTracker } from './changeTracker';
+import { AISummaryGenerator } from './aiSummaryGenerator';
 
 /**
- * Enhanced integration with GitHub Copilot Chat
- * This module provides deeper integration with Copilot's agent workflows
+ * Enhanced integration with GitHub Copilot Chat using proper SDK features
+ * Leverages Language Model API (vscode.lm) for AI-powered analysis
  */
 export class CopilotIntegration {
   private activeTrackingSessions = new Map<string, TrackingSession>();
+  private copilotModel: vscode.LanguageModelChat | undefined;
+  private outputChannel: vscode.OutputChannel;
 
-  constructor(private changeTracker: AgentChangeTracker) {}
+  constructor(
+    private changeTracker: AgentChangeTracker,
+    private aiSummaryGenerator: AISummaryGenerator,
+    outputChannel: vscode.OutputChannel
+  ) {
+    this.outputChannel = outputChannel;
+    this.initializeCopilotModel();
+  }
 
   /**
-   * Monitor Copilot chat interactions and track changes
+   * Initialize GitHub Copilot Language Model
+   */
+  private async initializeCopilotModel(): Promise<void> {
+    try {
+      const models = await vscode.lm.selectChatModels({ vendor: 'copilot', family: 'gpt-4o' });
+      if (models.length > 0) {
+        this.copilotModel = models[0];
+        this.outputChannel.appendLine(`✓ Copilot model ready: ${this.copilotModel.name}`);
+      } else {
+        // Fallback to any Copilot model
+        const fallbackModels = await vscode.lm.selectChatModels({ vendor: 'copilot' });
+        if (fallbackModels.length > 0) {
+          this.copilotModel = fallbackModels[0];
+          this.outputChannel.appendLine(`✓ Copilot model ready (fallback): ${this.copilotModel.name}`);
+        }
+      }
+    } catch (error) {
+      this.outputChannel.appendLine(`⚠ Failed to initialize Copilot model: ${error}`);
+    }
+  }
+
+  /**
+   * Monitor Copilot chat interactions and track changes using SDK features
    */
   async monitorCopilotChat(
     request: vscode.ChatRequest,
@@ -21,11 +53,16 @@ export class CopilotIntegration {
     token: vscode.CancellationToken
   ): Promise<void> {
     const sessionId = this.generateSessionId();
+    
+    // Extract Copilot-specific context (files, selections, codebase references)
+    const copilotContext = this.extractCopilotReferences(request);
+    
     const session: TrackingSession = {
       id: sessionId,
       startTime: Date.now(),
       userPrompt: request.prompt,
       chatContext,
+      copilotReferences: copilotContext,
       filesSnapshotted: new Set()
     };
 
@@ -39,16 +76,111 @@ export class CopilotIntegration {
       const context: ChangeContext = {
         userPrompt: request.prompt,
         sessionId,
-        conversationContext: this.extractConversationContext(chatContext)
+        conversationContext: JSON.stringify({
+          chatHistory: chatContext.history.length,
+          copilotReferences: copilotContext
+        })
       };
 
       this.changeTracker.setContext(context);
+
+      // Use Copilot to predict what changes will be made
+      if (this.copilotModel) {
+        const prediction = await this.predictChangesWithCopilot(request.prompt, copilotContext);
+        this.outputChannel.appendLine(`AI Prediction: ${prediction}`);
+      }
 
       // Monitor for file changes with a timeout
       this.scheduleChangeCommit(sessionId);
 
     } catch (error) {
-      console.error('Error in Copilot monitoring:', error);
+      this.outputChannel.appendLine(`Error in Copilot monitoring: ${error}`);
+    }
+  }
+
+  /**
+   * Extract Copilot-specific references from chat request
+   * Captures #file, #selection, #codebase variables
+   */
+  private extractCopilotReferences(request: vscode.ChatRequest): CopilotReferences {
+    const refs: CopilotReferences = {
+      files: [],
+      selections: [],
+      codebaseWide: false,
+      symbols: []
+    };
+
+    if (request.references) {
+      for (const ref of request.references) {
+        // File references (#file)
+        if (ref.id === 'vscode.file' && ref.value) {
+          const uri = this.extractUriFromReference(ref.value);
+          if (uri) refs.files.push(uri);
+        }
+        
+        // Selection references (#selection)
+        else if (ref.id === 'vscode.selection' && ref.value) {
+          refs.selections.push(ref.value);
+        }
+        
+        // Codebase-wide search (#codebase)
+        else if (ref.id === 'vscode.codebase') {
+          refs.codebaseWide = true;
+        }
+        
+        // Symbol references
+        else if (ref.id === 'vscode.symbol' && ref.value) {
+          refs.symbols.push(ref.value);
+        }
+      }
+    }
+
+    return refs;
+  }
+
+  /**
+   * Extract URI from reference value
+   */
+  private extractUriFromReference(value: any): string | null {
+    if (typeof value === 'string') {
+      return value;
+    } else if (typeof value === 'object' && value.uri) {
+      return value.uri.toString();
+    }
+    return null;
+  }
+
+  /**
+   * Use Copilot to predict what changes will be made
+   */
+  private async predictChangesWithCopilot(prompt: string, context: CopilotReferences): Promise<string> {
+    if (!this.copilotModel) return 'Copilot unavailable';
+
+    try {
+      const fileList = context.files.length > 0 
+        ? `\n\nReferenced files:\n${context.files.join('\n')}` 
+        : '';
+      
+      const predictionPrompt = `User requested: "${prompt}"${fileList}
+
+Briefly predict what code changes will likely be made (1-2 sentences). Focus on the files and type of changes.`;
+
+      const messages = [vscode.LanguageModelChatMessage.User(predictionPrompt)];
+      const response = await this.copilotModel.sendRequest(
+        messages, 
+        {}, 
+        new vscode.CancellationTokenSource().token
+      );
+
+      let prediction = '';
+      for await (const fragment of response.text) {
+        prediction += fragment;
+      }
+
+      return prediction.trim();
+    } catch (error) {
+      this.outputChannel.appendLine(`Prediction failed: ${error}`);
+      return 'Unable to predict changes';
     }
   }
 
@@ -56,6 +188,17 @@ export class CopilotIntegration {
    * Snapshot all files that might be modified
    */
   private async snapshotWorkspaceFiles(session: TrackingSession): Promise<void> {
+    // Snapshot files from Copilot references
+    for (const fileUri of session.copilotReferences.files) {
+      try {
+        const uri = vscode.Uri.parse(fileUri);
+        await this.changeTracker.snapshotFile(uri);
+        session.filesSnapshotted.add(uri.fsPath);
+      } catch (error) {
+        this.outputChannel.appendLine(`Failed to snapshot: ${fileUri}`);
+      }
+    }
+
     // Snapshot all open files
     for (const doc of vscode.workspace.textDocuments) {
       if (doc.uri.scheme === 'file' && !doc.isUntitled) {
@@ -64,15 +207,12 @@ export class CopilotIntegration {
       }
     }
 
-    // Also snapshot files mentioned in the prompt
-    const mentionedFiles = this.extractFileMentions(session.userPrompt);
-    for (const filePath of mentionedFiles) {
-      try {
-        const uri = vscode.Uri.file(filePath);
-        await this.changeTracker.snapshotFile(uri);
-        session.filesSnapshotted.add(uri.fsPath);
-      } catch {
-        // File might not exist
+    // If codebase-wide, snapshot more aggressively
+    if (session.copilotReferences.codebaseWide) {
+      const workspaceFiles = await vscode.workspace.findFiles('**/*.{ts,js,tsx,jsx,py,java,cs}', '**/node_modules/**', 50);
+      for (const file of workspaceFiles) {
+        await this.changeTracker.snapshotFile(file);
+        session.filesSnapshotted.add(file.fsPath);
       }
     }
   }
@@ -85,98 +225,22 @@ export class CopilotIntegration {
     setTimeout(async () => {
       const session = this.activeTrackingSessions.get(sessionId);
       if (session) {
+        // Use AI to generate summary
+        const summary = await this.aiSummaryGenerator.generateChangeSummary(
+          session.userPrompt,
+          [],
+          JSON.stringify(session.copilotReferences)
+        );
+        
         await this.changeTracker.commitChanges(
           'GitHub Copilot',
-          this.generateSmartSummary(session)
+          summary
         );
+        
         this.activeTrackingSessions.delete(sessionId);
+        this.outputChannel.appendLine(`Session ${sessionId} committed with AI summary`);
       }
     }, 3000);
-  }
-
-  /**
-   * Extract file mentions from user prompt
-   */
-  private extractFileMentions(prompt: string): string[] {
-    const files: string[] = [];
-    
-    // Match file patterns like: src/file.ts, ./components/Button.tsx
-    const filePattern = /(?:^|\s)(?:\.\/)?([a-zA-Z0-9_\-\/]+\.[a-zA-Z]+)/g;
-    let match;
-    
-    while ((match = filePattern.exec(prompt)) !== null) {
-      if (vscode.workspace.workspaceFolders) {
-        const fullPath = vscode.Uri.joinPath(
-          vscode.workspace.workspaceFolders[0].uri,
-          match[1]
-        ).fsPath;
-        files.push(fullPath);
-      }
-    }
-    
-    return files;
-  }
-
-  /**
-   * Extract relevant conversation context
-   */
-  private extractConversationContext(chatContext: vscode.ChatContext): string {
-    const history = chatContext.history.slice(-3); // Last 3 messages
-    return history.map(msg => {
-      if (msg instanceof vscode.ChatRequestTurn) {
-        return `User: ${msg.prompt}`;
-      } else if (msg instanceof vscode.ChatResponseTurn) {
-        // Extract text from response
-        return `Agent: ${this.extractResponseText(msg)}`;
-      }
-      return '';
-    }).join('\n');
-  }
-
-  /**
-   * Extract text from chat response
-   */
-  private extractResponseText(turn: vscode.ChatResponseTurn): string {
-    // Note: In real implementation, we'd parse the response parts
-    return '[Response content]';
-  }
-
-  /**
-   * Generate a smart summary based on the session
-   */
-  private generateSmartSummary(session: TrackingSession): string {
-    const duration = Date.now() - session.startTime;
-    const fileCount = session.filesSnapshotted.size;
-    
-    // Extract action from prompt
-    const action = this.inferActionFromPrompt(session.userPrompt);
-    
-    return `${action} (${fileCount} files, ${(duration / 1000).toFixed(1)}s)`;
-  }
-
-  /**
-   * Infer the type of action from the user prompt
-   */
-  private inferActionFromPrompt(prompt: string): string {
-    const lower = prompt.toLowerCase();
-    
-    if (lower.includes('create') || lower.includes('add') || lower.includes('new')) {
-      return 'Created new code';
-    } else if (lower.includes('refactor') || lower.includes('clean') || lower.includes('improve')) {
-      return 'Refactored code';
-    } else if (lower.includes('fix') || lower.includes('bug') || lower.includes('error')) {
-      return 'Fixed issue';
-    } else if (lower.includes('delete') || lower.includes('remove')) {
-      return 'Removed code';
-    } else if (lower.includes('update') || lower.includes('change') || lower.includes('modify')) {
-      return 'Updated code';
-    } else if (lower.includes('test')) {
-      return 'Added tests';
-    } else if (lower.includes('document') || lower.includes('comment')) {
-      return 'Updated documentation';
-    }
-    
-    return 'Modified code';
   }
 
   private generateSessionId(): string {
@@ -184,41 +248,42 @@ export class CopilotIntegration {
   }
 }
 
+/**
+ * Tracking session for monitoring Copilot interactions
+ */
 interface TrackingSession {
   id: string;
   startTime: number;
   userPrompt: string;
   chatContext: vscode.ChatContext;
+  copilotReferences: CopilotReferences;
   filesSnapshotted: Set<string>;
 }
 
 /**
- * Future: Register as a language model middleware
- * This would allow intercepting all LLM calls, not just chat
+ * Copilot-specific references extracted from chat request
+ * Includes #file, #selection, #codebase, and symbol references
+ */
+interface CopilotReferences {
+  files: string[];            // #file references
+  selections: any[];          // #selection references
+  codebaseWide: boolean;      // #codebase flag
+  symbols: any[];             // Symbol references
+}
+
+/**
+ * Future: Language Model Middleware for intercepting all AI operations
  */
 export class LanguageModelMiddleware {
-  // When the API is available, we can intercept:
-  // - Code completions
-  // - Inline chat edits
-  // - Notebook cell generations
-  // - Terminal command suggestions
-  
   async intercept(
-    modelRequest: any,
-    next: () => Promise<any>
-  ): Promise<any> {
-    // Capture request
+    modelRequest: vscode.LanguageModelChatMessage[],
+    options: any,
+    next: () => Promise<vscode.LanguageModelChatResponse>
+  ): Promise<vscode.LanguageModelChatResponse> {
     const startTime = Date.now();
-    
-    // Let the model run
     const result = await next();
-    
-    // Capture response and track changes
     const duration = Date.now() - startTime;
-    
-    // Track what changed
-    // ...
-    
+    console.log(`LM Response in ${duration}ms`);
     return result;
   }
 }

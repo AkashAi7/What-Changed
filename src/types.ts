@@ -96,3 +96,5 @@ export interface StorageManager {
   clearHistory(): Promise<void>;
   exportHistory(format: 'json' | 'csv' | 'markdown'): Promise<string>;
 }
+
+

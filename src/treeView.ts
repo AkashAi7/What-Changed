@@ -53,15 +53,20 @@ class ChangeRecordItem extends ChangeHistoryItem {
     this.tooltip.appendMarkdown(`**Agent:** ${change.agentName}\n\n`);
     this.tooltip.appendMarkdown(`**Summary:** ${change.summary}\n\n`);
     this.tooltip.appendMarkdown(`**User Prompt:** ${change.context.userPrompt}\n\n`);
-    this.tooltip.appendMarkdown(`**Files:** ${change.files.length}`);
+    this.tooltip.appendMarkdown(`**Files:** ${change.files.length}\n\n`);
+    
+    if (change.analysis) {
+      this.tooltip.appendMarkdown(`**Type:** ${change.analysis.changeType}\n`);
+      this.tooltip.appendMarkdown(`**Complexity:** ${change.analysis.complexity.level}\n`);
+    }
     
     this.contextValue = 'changeRecord';
     this.iconPath = new vscode.ThemeIcon('git-commit');
     
-    // Command to view details
+    // Command to view quick summary
     this.command = {
-      command: 'agentChangeTracker.viewChangeDetails',
-      title: 'View Change Details',
+      command: 'agentChangeTracker.viewQuickSummary',
+      title: 'View Quick Summary',
       arguments: [change]
     };
   }

@@ -4,6 +4,7 @@ import * as crypto from 'crypto';
 import { createTwoFilesPatch } from 'diff';
 import { ChangeRecord, ChangeAction, FileChange, ChangeContext, StorageManager } from './types';
 import { ChangeImpactAnalyzer } from './impactAnalyzer';
+import { AISummaryGenerator } from './aiSummaryGenerator';
 
 /**
  * Tracks changes made by AI agents in the workspace
@@ -18,13 +19,16 @@ export class AgentChangeTracker {
   private onChangeCommitted: vscode.EventEmitter<void> = new vscode.EventEmitter<void>();
   public readonly onDidCommitChange: vscode.Event<void> = this.onChangeCommitted.event;
   private impactAnalyzer: ChangeImpactAnalyzer;
+  private aiSummaryGenerator: AISummaryGenerator | undefined;
 
   constructor(
     private storageManager: StorageManager,
-    private outputChannel: vscode.OutputChannel
+    private outputChannel: vscode.OutputChannel,
+    aiSummaryGenerator?: AISummaryGenerator
   ) {
     this.currentSessionId = this.generateSessionId();
-    this.impactAnalyzer = new ChangeImpactAnalyzer(outputChannel);
+    this.impactAnalyzer = new ChangeImpactAnalyzer(outputChannel, aiSummaryGenerator);
+    this.aiSummaryGenerator = aiSummaryGenerator;
   }
 
   /**
@@ -97,6 +101,21 @@ export class AgentChangeTracker {
 
     const fileChanges: FileChange[] = Array.from(this.pendingChanges.values()).map(pc => pc.fileChange);
     
+    // Generate AI-powered summary if available
+    let aiSummary = summary;
+    if (!aiSummary && this.aiSummaryGenerator && this.currentContext) {
+      this.outputChannel.appendLine('Generating AI-powered summary...');
+      try {
+        aiSummary = await this.aiSummaryGenerator.generateChangeSummary(
+          this.currentContext.userPrompt,
+          fileChanges,
+          this.currentContext.conversationContext
+        );
+      } catch (error) {
+        this.outputChannel.appendLine(`AI summary generation failed: ${error}`);
+      }
+    }
+    
     const record: ChangeRecord = {
       id: this.generateId(),
       timestamp: Date.now(),
@@ -107,7 +126,7 @@ export class AgentChangeTracker {
         userPrompt: 'Manual file changes',
         sessionId: this.currentSessionId
       },
-      summary: summary || this.generateSummary(fileChanges),
+      summary: aiSummary || this.generateSummary(fileChanges),
       metadata: {
         workspaceFolder: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '',
         branch: await this.getCurrentBranch(),
@@ -131,7 +150,7 @@ export class AgentChangeTracker {
     };
     
     // Update summary with analysis
-    record.summary = `[${analysis.changeType}] ${analysis.summary}`;
+    record.summary = `[${analysis.changeType}] ${aiSummary || analysis.summary}`;
 
     await this.storageManager.saveChange(record);
     

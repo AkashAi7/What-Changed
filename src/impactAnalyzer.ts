@@ -1,20 +1,34 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { ChangeRecord, FileChange, ChangeAction } from './types';
+import { AISummaryGenerator } from './aiSummaryGenerator';
 
 /**
  * Analyzes changes and provides intelligent summaries and impact analysis
+ * Now enhanced with AI-powered workspace-wide analysis using GitHub Copilot SDK
  */
 export class ChangeImpactAnalyzer {
-  constructor(private outputChannel: vscode.OutputChannel) {}
+  constructor(
+    private outputChannel: vscode.OutputChannel,
+    private aiGenerator?: AISummaryGenerator
+  ) {}
 
   /**
    * Generate comprehensive change summary with impact analysis
+   * Uses AI for deep workspace understanding when available
    */
   async analyzeChange(record: ChangeRecord): Promise<ChangeAnalysis> {
     const summary = this.generateDetailedSummary(record);
-    const impact = await this.analyzeImpact(record);
-    const risks = this.identifyRisks(record);
+    
+    // Use AI for deep workspace analysis if available
+    const impact = this.aiGenerator 
+      ? await this.analyzeImpactWithAI(record)
+      : await this.analyzeImpact(record);
+    
+    const risks = this.aiGenerator
+      ? await this.identifyRisksWithAI(record)
+      : this.identifyRisks(record);
+      
     const affectedComponents = this.identifyAffectedComponents(record);
     
     return {
@@ -84,6 +98,98 @@ export class ChangeImpactAnalyzer {
       affectedModules: moduleImpact,
       potentiallyAffectedFiles: await this.findPotentiallyAffectedFiles(record)
     };
+  }
+
+  /**
+   * Use Copilot to analyze impact across entire workspace
+   * Provides comprehensive analysis using AI's understanding of the codebase
+   */
+  private async analyzeImpactWithAI(record: ChangeRecord): Promise<ImpactAnalysis> {
+    if (!this.aiGenerator) {
+      return this.analyzeImpact(record);
+    }
+
+    try {
+      this.outputChannel.appendLine('🤖 Using Copilot to analyze workspace impact...');
+
+      // Build context about changed files
+      const changedFiles = record.files.map(f => ({
+        path: f.path,
+        action: f.action.toString(),
+        linesChanged: f.linesAdded + f.linesRemoved
+      }));
+
+      // Ask Copilot to analyze using @workspace context
+      const workspaceAnalysis = await this.aiGenerator.analyzeWorkspaceImpact(
+        changedFiles,
+        record.context.userPrompt
+      );
+
+      this.outputChannel.appendLine(`✓ AI analysis complete: ${workspaceAnalysis.affectedFiles.length} files affected`);
+
+      return {
+        scope: this.determineImpactScope(record),
+        affectedDirectories: this.analyzeDirectoryImpact(record.files.map(f => f.path)),
+        crossFileReferences: workspaceAnalysis.crossFileImpact.map(impact => ({
+          sourceFile: impact.sourceFile,
+          impactType: impact.impactType as 'deletion' | 'api-change' | 'rename',
+          affectedFiles: impact.affectedFiles,
+          severity: impact.severity,
+          description: impact.description
+        })),
+        affectedModules: workspaceAnalysis.affectedModules,
+        potentiallyAffectedFiles: workspaceAnalysis.affectedFiles,
+        aiInsights: workspaceAnalysis.insights
+      };
+
+    } catch (error) {
+      this.outputChannel.appendLine(`⚠️ AI analysis failed, falling back: ${error}`);
+      return this.analyzeImpact(record);
+    }
+  }
+
+  /**
+   * Use Copilot to identify risks with workspace context
+   * Provides intelligent risk assessment based on entire codebase
+   */
+  private async identifyRisksWithAI(record: ChangeRecord): Promise<Risk[]> {
+    if (!this.aiGenerator) {
+      return this.identifyRisks(record);
+    }
+
+    try {
+      this.outputChannel.appendLine('🤖 Using Copilot to assess risks...');
+
+      const aiRisks = await this.aiGenerator.assessRisks(
+        record.files,
+        record.context.userPrompt
+      );
+
+      // Convert AI risks to our Risk format and combine with rule-based risks
+      const convertedAIRisks: Risk[] = aiRisks.map(risk => ({
+        level: risk.level,
+        category: risk.category as 'complexity' | 'breaking-change' | 'configuration' | 'scope' | 'security',
+        description: risk.description,
+        recommendation: risk.recommendation
+      }));
+
+      // Combine AI risks with rule-based risks, removing duplicates
+      const basicRisks = this.identifyRisks(record);
+      const allRisks = [...convertedAIRisks, ...basicRisks];
+      
+      // Deduplicate based on description
+      const uniqueRisks = allRisks.filter((risk, index, self) =>
+        index === self.findIndex((r) => r.description === risk.description)
+      );
+
+      this.outputChannel.appendLine(`✓ AI risk assessment: ${convertedAIRisks.length} AI risks, ${basicRisks.length} rule-based risks`);
+
+      return uniqueRisks;
+
+    } catch (error) {
+      this.outputChannel.appendLine(`⚠️ AI risk assessment failed: ${error}`);
+      return this.identifyRisks(record);
+    }
   }
 
   /**
@@ -466,6 +572,7 @@ export interface ImpactAnalysis {
   crossFileReferences: CrossFileImpact[];
   affectedModules: string[];
   potentiallyAffectedFiles: string[];
+  aiInsights?: string[]; // AI-generated insights about the impact
 }
 
 export interface DirectoryImpact {

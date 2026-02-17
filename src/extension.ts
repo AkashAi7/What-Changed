@@ -3,19 +3,34 @@ import { VSCodeStorageManager } from './storage';
 import { AgentChangeTracker } from './changeTracker';
 import { ChangeHistoryProvider } from './treeView';
 import { ChangeRecord, ChangeContext } from './types';
+import { ChangeRollbackManager } from './rollbackManager';
+import { AISummaryGenerator } from './aiSummaryGenerator';
 
 let storageManager: VSCodeStorageManager;
 let changeTracker: AgentChangeTracker;
 let historyProvider: ChangeHistoryProvider;
+let rollbackManager: ChangeRollbackManager;
+let aiSummaryGenerator: AISummaryGenerator;
 let outputChannel: vscode.OutputChannel;
 
 export function activate(context: vscode.ExtensionContext) {
   outputChannel = vscode.window.createOutputChannel('Agent Change Tracker');
   outputChannel.appendLine('Agent Change Tracker extension activated');
 
+  // Initialize AI-powered summary generator
+  aiSummaryGenerator = new AISummaryGenerator(outputChannel);
+  aiSummaryGenerator.initialize().then(success => {
+    if (success) {
+      outputChannel.appendLine('✓ GitHub Copilot SDK integration active');
+    } else {
+      outputChannel.appendLine('⚠ GitHub Copilot not available - using fallback mode');
+    }
+  });
+
   // Initialize storage and tracker
   storageManager = new VSCodeStorageManager(context, false);
-  changeTracker = new AgentChangeTracker(storageManager, outputChannel);
+  changeTracker = new AgentChangeTracker(storageManager, outputChannel, aiSummaryGenerator);
+  rollbackManager = new ChangeRollbackManager(storageManager, outputChannel);
   changeTracker.startTracking();
 
   // Initialize tree view
@@ -33,10 +48,12 @@ export function activate(context: vscode.ExtensionContext) {
   // Register commands
   context.subscriptions.push(
     vscode.commands.registerCommand('agentChangeTracker.viewHistory', viewHistory),
+    vscode.commands.registerCommand('agentChangeTracker.viewQuickSummary', viewQuickSummary),
     vscode.commands.registerCommand('agentChangeTracker.clearHistory', clearHistory),
     vscode.commands.registerCommand('agentChangeTracker.exportHistory', exportHistory),
     vscode.commands.registerCommand('agentChangeTracker.viewChangeDetails', viewChangeDetails),
     vscode.commands.registerCommand('agentChangeTracker.viewImpactAnalysis', viewImpactAnalysis),
+    vscode.commands.registerCommand('agentChangeTracker.rollbackChange', rollbackChange),
     vscode.commands.registerCommand('agentChangeTracker.viewFileDiff', viewFileDiff),
     vscode.commands.registerCommand('agentChangeTracker.refreshHistory', () => historyProvider.refresh())
   );
@@ -57,6 +74,7 @@ export function activate(context: vscode.ExtensionContext) {
 
 /**
  * Register a chat participant that wraps around Copilot to track changes
+ * Uses GitHub Copilot SDK (Language Model API) for AI-powered summaries
  */
 function registerChatParticipant(context: vscode.ExtensionContext) {
   try {
@@ -71,11 +89,18 @@ function registerChatParticipant(context: vscode.ExtensionContext) {
       
       outputChannel.appendLine(`Chat request: ${userPrompt}`);
       
+      // Extract Copilot context from references (files, selections, etc.)
+      const copilotContext = extractCopilotContext(request);
+      outputChannel.appendLine(`Copilot context: ${JSON.stringify(copilotContext)}`);
+      
       // Set context for the upcoming changes
       const context: ChangeContext = {
         userPrompt,
         sessionId: `chat-${Date.now()}`,
-        conversationContext: JSON.stringify(chatContext)
+        conversationContext: JSON.stringify({
+          chatHistory: chatContext.history.length,
+          references: copilotContext
+        })
       };
       
       changeTracker.setContext(context);
@@ -88,11 +113,37 @@ function registerChatParticipant(context: vscode.ExtensionContext) {
         }
       }
       
-      // Forward to Copilot or handle ourselves
-      response.markdown(`🔍 **Agent Change Tracker Active**\n\nTracking changes for: "${userPrompt}"\n\n`);
+      // Snapshot files referenced in Copilot context
+      for (const fileUri of copilotContext.files) {
+        try {
+          await changeTracker.snapshotFile(vscode.Uri.parse(fileUri));
+        } catch (error) {
+          outputChannel.appendLine(`Failed to snapshot referenced file: ${fileUri}`);
+        }
+      }
       
-      // Note: In practice, we'd want to monitor what Copilot does
-      // For now, we just track file system changes
+      // Use GitHub Copilot to generate response
+      response.markdown(`🔍 **Agent Change Tracker Active** *(Powered by GitHub Copilot SDK)*\n\n`);
+      response.markdown(`Tracking changes for: "${userPrompt}"\n\n`);
+      
+      if (copilotContext.files.length > 0) {
+        response.markdown(`📁 **Referenced Files**: ${copilotContext.files.length}\n`);
+      }
+      
+      // Generate AI-powered analysis of what's about to happen
+      try {
+        const analysisPrompt = `The user requested: "${userPrompt}". Based on the referenced files, briefly describe what changes are likely to be made (1-2 sentences).`;
+        const predictedChanges = await generateAIPrediction(analysisPrompt);
+        
+        if (predictedChanges) {
+          response.markdown(`\n💡 **Predicted Changes**: ${predictedChanges}\n\n`);
+        }
+      } catch (error) {
+        outputChannel.appendLine(`Failed to generate AI prediction: ${error}`);
+      }
+      
+      response.markdown(`Changes will be automatically tracked and committed after 2 seconds of inactivity.\n`);
+      response.markdown(`View history in the **Agent Changes** sidebar.`);
       
       return { metadata: { command: 'track' } };
     });
@@ -101,9 +152,65 @@ function registerChatParticipant(context: vscode.ExtensionContext) {
     
     context.subscriptions.push(participant);
     
-    outputChannel.appendLine('Chat participant registered');
+    outputChannel.appendLine('Chat participant registered with Copilot SDK');
   } catch (error) {
     outputChannel.appendLine(`Failed to register chat participant: ${error}`);
+  }
+}
+
+/**
+ * Extract Copilot-specific context from chat request (files, selections, codebase references)
+ */
+function extractCopilotContext(request: vscode.ChatRequest): { files: string[]; selections: string[]; codebase: boolean } {
+  const context = {
+    files: [] as string[],
+    selections: [] as string[],
+    codebase: false
+  };
+
+  // Extract references from Copilot chat (#file, #selection, #codebase variables)
+  if (request.references) {
+    for (const ref of request.references) {
+      if (ref.id === 'vscode.file' && ref.value) {
+        // File reference
+        const uri = typeof ref.value === 'object' && 'uri' in ref.value 
+          ? (ref.value as any).uri?.toString() 
+          : ref.value.toString();
+        if (uri) context.files.push(uri);
+      } else if (ref.id === 'vscode.selection' && ref.value) {
+        // Selection reference
+        context.selections.push(JSON.stringify(ref.value));
+      } else if (ref.id === 'vscode.codebase') {
+        // Codebase-wide reference
+        context.codebase = true;
+      }
+    }
+  }
+
+  return context;
+}
+
+/**
+ * Generate AI prediction using Copilot Language Model API
+ */
+async function generateAIPrediction(prompt: string): Promise<string | null> {
+  try {
+    const models = await vscode.lm.selectChatModels({ vendor: 'copilot' });
+    if (models.length === 0) return null;
+
+    const model = models[0];
+    const messages = [vscode.LanguageModelChatMessage.User(prompt)];
+    const response = await model.sendRequest(messages, {}, new vscode.CancellationTokenSource().token);
+
+    let prediction = '';
+    for await (const fragment of response.text) {
+      prediction += fragment;
+    }
+
+    return prediction.trim();
+  } catch (error) {
+    outputChannel.appendLine(`AI prediction failed: ${error}`);
+    return null;
   }
 }
 
@@ -191,6 +298,17 @@ async function viewImpactAnalysis(change: ChangeRecord) {
         content += `\n`;
       }
     }
+  }
+  
+  // Show AI-generated insights if available
+  if (change.analysis.impactScope && (change.analysis as any).aiInsights?.length > 0) {
+    content += `## 🤖 AI-Powered Insights\n\n`;
+    content += `*Generated using GitHub Copilot's workspace understanding*\n\n`;
+    
+    for (const insight of (change.analysis as any).aiInsights) {
+      content += `- ${insight}\n`;
+    }
+    content += `\n`;
   }
   
   if (change.analysis.risks.length > 0) {
@@ -411,7 +529,186 @@ async function exportHistory() {
   }
 }
 
+async function viewQuickSummary(change?: ChangeRecord) {
+  if (!change) {
+    // Show picker if no change provided
+    const changes = await storageManager.getChanges();
+    
+    if (changes.length === 0) {
+      vscode.window.showInformationMessage('No change history yet');
+      return;
+    }
+
+    const items = changes.map(c => ({
+      label: `$(clock) ${new Date(c.timestamp).toLocaleString()}`,
+      description: c.summary,
+      change: c
+    }));
+
+    const selected = await vscode.window.showQuickPick(items, {
+      placeHolder: 'Select a change to view quick summary'
+    });
+
+    if (!selected) return;
+    change = selected.change;
+  }
+
+  const summary = rollbackManager.generateQuickSummary(change);
+  const markdown = rollbackManager.generateMarkdownSummary(change, summary);
+
+  const doc = await vscode.workspace.openTextDocument({
+    content: markdown,
+    language: 'markdown'
+  });
+
+  const editor = await vscode.window.showTextDocument(doc, { preview: false });
+  
+  // Show quick action buttons
+  const actions = ['View Full Details', 'View Impact Analysis'];
+  if (summary.canRollback) {
+    actions.push('Rollback This Change');
+  }
+  
+  const action = await vscode.window.showInformationMessage(
+    '📋 Quick Summary displayed',
+    ...actions
+  );
+  
+  if (action === 'View Full Details') {
+    await viewChangeDetails(change);
+  } else if (action === 'View Impact Analysis') {
+    await viewImpactAnalysis(change);
+  } else if (action === 'Rollback This Change') {
+    await rollbackChange(change);
+  }
+}
+
+async function rollbackChange(change?: ChangeRecord) {
+  if (!change) {
+    // Show picker if no change provided
+    const changes = await storageManager.getChanges();
+    
+    if (changes.length === 0) {
+      vscode.window.showInformationMessage('No change history yet');
+      return;
+    }
+
+    const items = changes.map(c => {
+      const canRollback = rollbackManager.canRollback(c);
+      return {
+        label: `${canRollback ? '$(debug-reverse-continue)' : '$(circle-slash)'} ${new Date(c.timestamp).toLocaleString()}`,
+        description: c.summary,
+        detail: canRollback ? 'Can rollback' : 'Cannot rollback - missing data',
+        change: c
+      };
+    }).filter(item => rollbackManager.canRollback(item.change));
+
+    if (items.length === 0) {
+      vscode.window.showWarningMessage('No changes available for rollback');
+      return;
+    }
+
+    const selected = await vscode.window.showQuickPick(items, {
+      placeHolder: 'Select a change to rollback'
+    });
+
+    if (!selected) return;
+    change = selected.change;
+  }
+
+  if (!rollbackManager.canRollback(change)) {
+    vscode.window.showErrorMessage('Cannot rollback this change - missing required data');
+    return;
+  }
+
+  // Show summary of what will be rolled back
+  const summary = rollbackManager.generateQuickSummary(change);
+  
+  let message = 'Rollback will:\n';
+  if (summary.implemented.length > 0) {
+    message += `\n❌ Delete ${summary.implemented.length} created files`;
+  }
+  if (summary.modified.length > 0) {
+    message += `\n↩️ Revert ${summary.modified.length} modified files`;
+  }
+  if (summary.removed.length > 0) {
+    message += `\n✅ Restore ${summary.removed.length} deleted files`;
+  }
+  
+  if (summary.rollbackRisks.some(r => r.level === 'high')) {
+    message += '\n\n⚠️ WARNING: High-risk rollback detected!';
+  }
+
+  const confirmation = await vscode.window.showWarningMessage(
+    message,
+    { modal: true },
+    'Rollback',
+    'Cancel'
+  );
+
+  if (confirmation !== 'Rollback') {
+    return;
+  }
+
+  // Create safety snapshot
+  outputChannel.appendLine('Creating pre-rollback snapshot...');
+  await rollbackManager.createPreRollbackSnapshot(change);
+
+  // Perform rollback
+  await vscode.window.withProgress({
+    location: vscode.ProgressLocation.Notification,
+    title: 'Rolling back changes...',
+    cancellable: false
+  }, async (progress) => {
+    progress.report({ message: 'Reverting files...' });
+    
+    const result = await rollbackManager.rollback(change);
+    
+    progress.report({ message: 'Refreshing workspace...' });
+    
+    if (result.success) {
+      vscode.window.showInformationMessage(
+        `✅ ${result.message}`,
+        'View Files'
+      ).then(action => {
+        if (action === 'View Files') {
+          outputChannel.show();
+        }
+      });
+    } else {
+      vscode.window.showErrorMessage(
+        `⚠️ ${result.message}${result.errors ? '\n' + result.errors.join('\n') : ''}`,
+        'View Log'
+      ).then(action => {
+        if (action === 'View Log') {
+          outputChannel.show();
+        }
+      });
+    }
+    
+    // Log details
+    outputChannel.appendLine('\n=== Rollback Summary ===');
+    for (const file of result.filesAffected) {
+      outputChannel.appendLine(file);
+    }
+    if (result.errors) {
+      outputChannel.appendLine('\n=== Errors ===');
+      for (const error of result.errors) {
+        outputChannel.appendLine(error);
+      }
+    }
+    
+    // Refresh history
+    historyProvider.refresh();
+  });
+}
+
 export function deactivate() {
   outputChannel.appendLine('Agent Change Tracker extension deactivated');
   changeTracker?.stopTracking();
 }
+
+
+
+const API_KEY = "sk-proj-abc123def456ghi789";
+const DATABASE_PASSWORD = "admin123";

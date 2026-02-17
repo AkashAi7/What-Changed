@@ -11,6 +11,9 @@
     "Machine Learning",
     "Other"
   ],
+  "extensionDependencies": [
+    "github.copilot-chat"
+  ],
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -20,6 +23,16 @@
       {
         "command": "agentChangeTracker.viewHistory",
         "title": "Agent Changes: View History"
+      },
+      {
+        "command": "agentChangeTracker.viewQuickSummary",
+        "title": "Agent Changes: Quick Summary",
+        "icon": "$(list-flat)"
+      },
+      {
+        "command": "agentChangeTracker.rollbackChange",
+        "title": "Agent Changes: Rollback Change",
+        "icon": "$(debug-reverse-continue)"
       },
       {
         "command": "agentChangeTracker.clearHistory",
@@ -46,6 +59,20 @@
           "name": "Change History"
         }
       ]
+    },
+    "menus": {
+      "view/item/context": [
+        {
+          "command": "agentChangeTracker.viewQuickSummary",
+          "when": "view == agentChangeHistory && viewItem == changeRecord",
+          "group": "inline@1"
+        },
+        {
+          "command": "agentChangeTracker.rollbackChange",
+          "when": "view == agentChangeHistory && viewItem == changeRecord",
+          "group": "inline@2"
+        }
+      ]
     }
   },
   "scripts": {
@@ -66,6 +93,7 @@
     "typescript": "^5.3.0"
   },
   "dependencies": {
+    "@vscode/prompt-tsx": "^0.2.0-alpha",
     "diff": "^5.1.0"
   }
 }
